@@ -1,7 +1,9 @@
-import type {
-  StateCreator,
-  StoreApi,
-  StoreMutatorIdentifier,
+import {
+  type StateCreator,
+  type StoreApi,
+  type StoreMutatorIdentifier,
+  isTransactionActive,
+  registerTransactionHooks,
 } from '../vanilla.ts'
 
 export interface StateStorage<R = unknown> {
@@ -217,15 +219,32 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
 
   const savedSetState = api.setState
 
-  api.setState = (...args) => {
-    savedSetState(...(args as Parameters<typeof savedSetState>))
+  // Outside a transaction every update is persisted immediately, preserving
+  // the historical behavior. Inside a transaction nothing is written until the
+  // commit point, where `setItem` runs once against the final state. A write
+  // failure of any participating store fails the whole transaction and triggers
+  // a full rollback.
+  const transactionHooks = {
+    onCommit: setItem,
+    onRollback: () => {},
+  }
+  const persistSetState: typeof savedSetState = (...args) => {
+    const inTransaction = isTransactionActive()
+    const result = savedSetState(...(args as Parameters<typeof savedSetState>))
+    if (inTransaction) {
+      registerTransactionHooks(api as StoreApi<unknown>, transactionHooks)
+      return result
+    }
     return setItem()
+  }
+
+  api.setState = (...args) => {
+    return persistSetState(...(args as Parameters<typeof savedSetState>))
   }
 
   const configResult = config(
     (...args) => {
-      set(...(args as Parameters<typeof set>))
-      return setItem()
+      return persistSetState(...(args as Parameters<typeof set>))
     },
     get,
     api,

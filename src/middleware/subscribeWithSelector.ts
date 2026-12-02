@@ -46,16 +46,22 @@ type SubscribeWithSelectorImpl = <T extends object>(
 const subscribeWithSelectorImpl: SubscribeWithSelectorImpl =
   (fn) => (set, get, api) => {
     type S = ReturnType<typeof fn>
-    type Listener = (state: S, previousState: S) => void
+    type Listener = (state: S, previousState: S, rollback?: boolean) => void
     const origSubscribe = api.subscribe as (listener: Listener) => () => void
     api.subscribe = ((selector: any, optListener: any, options: any) => {
       let listener: Listener = selector // if no selector
       if (optListener) {
         const equalityFn = options?.equalityFn || Object.is
         let currentSlice = selector(api.getState())
-        listener = (state) => {
+        listener = (state, _previousState, rollback) => {
           const nextSlice = selector(state)
-          if (!equalityFn(currentSlice, nextSlice)) {
+          // Intermediate flushes inside a transaction may already have
+          // advanced `currentSlice`, so after a rollback `equalityFn` can
+          // judge the restored slice unchanged and swallow the notification,
+          // leaving the subscriber stuck on a stale value. A rollback
+          // notification bypasses the guard and always re-fires with the
+          // restored slice.
+          if (rollback || !equalityFn(currentSlice, nextSlice)) {
             const previousSlice = currentSlice
             optListener((currentSlice = nextSlice), previousSlice)
           }
