@@ -122,6 +122,16 @@ export interface PersistOptions<
 
 type PersistListener<S> = (state: S) => void
 
+type HydrationGeneration = {
+  id: number
+  // Top-level keys written by user code while this generation was pending.
+  userKeys: Set<string>
+  // The merged hydration state has been committed to the store.
+  committed: boolean
+  // This generation's single terminal settlement has run.
+  settled: boolean
+}
+
 type StorePersist<S, Ps, Pr> = S extends {
   getState: () => infer T
   setState: {
@@ -187,9 +197,11 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
   }
 
   let hasHydrated = false
-  // Counter to track hydration versions and prevent race conditions
-  // when multiple rehydrate() calls happen concurrently
+  // Monotonic generation counter. Every hydrate() takes the next id and
+  // clearStorage() bumps it too, so any in-flight generation can be
+  // invalidated by a newer hydration or by clearing the storage.
   let hydrationVersion = 0
+  let activeGeneration: HydrationGeneration | null = null
   const hydrationListeners = new Set<PersistListener<S>>()
   const finishHydrationListeners = new Set<PersistListener<S>>()
   let storage = options.storage
@@ -217,14 +229,55 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
 
   const savedSetState = api.setState
 
+  // Capture the top-level keys touched by a user write that happens while the
+  // current hydration generation is pending. Object partials expose their
+  // keys directly; functional updaters are wrapped so the keys of the state
+  // they return are recorded when the store applies the update.
+  const trackWriteArgs = (args: unknown[]): unknown[] => {
+    const generation = activeGeneration
+    if (
+      !generation ||
+      generation.committed ||
+      generation.id !== hydrationVersion
+    ) {
+      return args
+    }
+    const [partial, ...rest] = args
+    if (typeof partial === 'function') {
+      const updater = partial as (state: S) => S | Partial<S>
+      return [
+        (currentState: S) => {
+          const nextState = updater(currentState)
+          if (nextState && typeof nextState === 'object') {
+            for (const key of Object.keys(nextState as object)) {
+              generation.userKeys.add(key)
+            }
+          }
+          return nextState
+        },
+        ...rest,
+      ]
+    }
+    if (partial && typeof partial === 'object') {
+      for (const key of Object.keys(partial as object)) {
+        generation.userKeys.add(key)
+      }
+    }
+    return args
+  }
+
   api.setState = (...args) => {
-    savedSetState(...(args as Parameters<typeof savedSetState>))
+    savedSetState(
+      ...(trackWriteArgs(args as unknown[]) as Parameters<
+        typeof savedSetState
+      >),
+    )
     return setItem()
   }
 
   const configResult = config(
     (...args) => {
-      set(...(args as Parameters<typeof set>))
+      set(...(trackWriteArgs(args as unknown[]) as Parameters<typeof set>))
       return setItem()
     },
     get,
@@ -238,6 +291,53 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
   // to avoid this, we merge the state from localStorage into the initial state.
   let stateFromStorage: S | undefined
 
+  // Settle one hydration generation exactly once. Only the current generation
+  // may settle: a generation superseded by a newer hydrate() or invalidated
+  // by clearStorage() is discarded without flipping hasHydrated, invoking the
+  // post-rehydration callback, or notifying finish listeners.
+  const finalizeHydration = (
+    generation: HydrationGeneration,
+    postRehydrationCallback: ((state?: S, error?: unknown) => void) | undefined,
+    outcome: { ok: true } | { ok: false; error: unknown },
+  ) => {
+    if (generation.id !== hydrationVersion || generation.settled) {
+      return
+    }
+    generation.settled = true
+    // Reaching a terminal state (committed, or a read/parse/migration
+    // failure) counts as hydrated so finish listeners and loading skeletons
+    // gated on this flag are always released.
+    hasHydrated = true
+
+    const latestState = get() ?? configResult
+
+    if (outcome.ok) {
+      // Keep stateFromStorage pointing at the latest state in case the
+      // post-rehydration callback updated it (synchronous create() path).
+      stateFromStorage = latestState as S
+      try {
+        postRehydrationCallback?.(latestState, undefined)
+      } catch {
+        // A throwing rehydration callback must not block settlement.
+      }
+      stateFromStorage = get() ?? stateFromStorage
+    } else {
+      try {
+        postRehydrationCallback?.(undefined, outcome.error)
+      } catch {
+        // A throwing rehydration callback must not block settlement.
+      }
+    }
+
+    finishHydrationListeners.forEach((cb) => {
+      try {
+        cb(get() ?? latestState)
+      } catch {
+        // Continue notifying the remaining finish listeners.
+      }
+    })
+  }
+
   // rehydrate initial state with existing stored state
   const hydrate = () => {
     if (!storage) return
@@ -247,13 +347,22 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     // as a backup  to 'get()' so listeners and 'onRehydrateStorage' are called with
     // the latest available state.
 
-    // Increment version to invalidate any in-flight hydration
-    const currentVersion = ++hydrationVersion
+    // A fresh generation invalidates any in-flight hydration.
+    const generation: HydrationGeneration = {
+      id: ++hydrationVersion,
+      userKeys: new Set<string>(),
+      committed: false,
+      settled: false,
+    }
+    activeGeneration = generation
     hasHydrated = false
     hydrationListeners.forEach((cb) => cb(get() ?? configResult))
 
-    const postRehydrationCallback =
-      options.onRehydrateStorage?.(get() ?? configResult) || undefined
+    const postRehydrationCallback = (options.onRehydrateStorage?.(
+      get() ?? configResult,
+    ) ?? undefined) as ((state?: S, error?: unknown) => void) | undefined
+
+    const isCurrentGeneration = () => generation.id === hydrationVersion
 
     // bind is used to avoid `TypeError: Illegal invocation` error
     return toThenable(storage.getItem.bind(storage))(options.name)
@@ -284,44 +393,62 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
       })
       .then((migrationResult) => {
         // Abort if a newer hydration has started
-        if (currentVersion !== hydrationVersion) {
+        if (!isCurrentGeneration()) {
           return
         }
-        const [migrated, migratedState] = migrationResult
-        stateFromStorage = options.merge(
-          migratedState as S,
-          get() ?? configResult,
-        )
+        const [migrated, migratedState] = migrationResult as readonly [
+          boolean,
+          unknown,
+        ]
+        const currentState = (get() ?? configResult) as S
+        let mergedState = options.merge(migratedState as S, currentState)
 
-        set(stateFromStorage as S, true)
+        // Keys the user wrote while this hydration was pending keep their
+        // current value: the stale snapshot must not replace them.
+        if (generation.userKeys.size > 0) {
+          const preservedState = {
+            ...(mergedState as object),
+          } as Record<string, unknown>
+          for (const key of generation.userKeys) {
+            if (key in (currentState as object)) {
+              preservedState[key] = (currentState as Record<string, unknown>)[
+                key
+              ]
+            }
+          }
+          mergedState = preservedState as S
+        }
+
+        generation.committed = true
+        stateFromStorage = mergedState
+
+        // Assign immediately so synchronous storage is fully hydrated when
+        // create() returns; broadcast through the store's batched notification
+        // port so subscribers observe the settled commit.
+        api.batch(() => {
+          set(mergedState as S, true)
+        })
+
         if (migrated) {
           return setItem()
         }
       })
       .then(() => {
-        // Abort if a newer hydration has started
-        if (currentVersion !== hydrationVersion) {
+        if (!isCurrentGeneration()) {
           return
         }
-        postRehydrationCallback?.(get(), undefined)
-
-        // It's possible that 'postRehydrationCallback' updated the state. To ensure
-        // that isn't overwritten when returning 'stateFromStorage' below
-        // (synchronous-case only), update 'stateFromStorage' to point to the latest
-        // state. In the asynchronous case, 'stateFromStorage' isn't used after this
-        // callback, so there's no harm in updating it to match the latest state.
-        stateFromStorage = get()
-        hasHydrated = true
-        finishHydrationListeners.forEach((cb) => cb(stateFromStorage as S))
+        finalizeHydration(generation, postRehydrationCallback, { ok: true })
       })
       .then(
         () => undefined,
         (e: unknown) => {
-          // Abort if a newer hydration has started
-          if (currentVersion !== hydrationVersion) {
+          if (!isCurrentGeneration()) {
             return
           }
-          postRehydrationCallback?.(undefined, e)
+          finalizeHydration(generation, postRehydrationCallback, {
+            ok: false,
+            error: e,
+          })
         },
       )
   }
@@ -338,7 +465,11 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
       }
     },
     clearStorage: () => {
-      ++hydrationVersion
+      // Revoke any in-flight generation before touching storage so a
+      // throwing removeItem still invalidates the active hydration.
+      hydrationVersion += 1
+      activeGeneration = null
+      hasHydrated = false
       storage?.removeItem(options.name)
     },
     getOptions: () => options,

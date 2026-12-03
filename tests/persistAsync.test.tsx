@@ -1,6 +1,6 @@
 /// <reference types="node" />
 
-import { StrictMode, useEffect } from 'react'
+import { StrictMode, useEffect, useState } from 'react'
 import { act, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { create } from 'zustand'
@@ -978,7 +978,7 @@ describe('persist middleware with async configuration', () => {
     expect(onFinishHydrationSpy).toHaveBeenCalledWith({ count: 30 })
   })
 
-  it('should not overwrite user state changes made during async hydration', async () => {
+  it('should preserve user-written keys when async hydration commits', async () => {
     const storage = {
       getItem: async () => {
         await sleep(20)
@@ -1010,12 +1010,11 @@ describe('persist middleware with async configuration', () => {
     // Complete hydration
     await act(() => vi.advanceTimersByTimeAsync(10))
 
-    // The merge function combines storage state with current state
-    // Storage has count: 42, userValue: 'from-storage'
-    // Current state before merge has count: 100, userValue: 'initial'
-    // After merge (storage overwrites): count: 42, userValue: 'from-storage'
+    // The hydration commit keeps the current value for keys the user wrote
+    // while hydration was pending (count), while untouched keys are still
+    // taken from the stored snapshot (userValue).
     expect(useBoundStore.getState()).toEqual({
-      count: 42,
+      count: 100,
       userValue: 'from-storage',
     })
   })
@@ -1240,5 +1239,254 @@ describe('persist clearStorage hydration generation', () => {
     expect(finishHydrationListener).toHaveBeenCalledExactlyOnceWith({
       count: 2,
     })
+  })
+})
+
+describe('persist hydration settlement and concurrent writes', () => {
+  type Snapshot = {
+    state: { count: number; note: string }
+    version: number
+  }
+
+  const rejectableDeferred = <T,>() => {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('settles after corrupt async JSON with exactly one finish notification', async () => {
+    const finishHydrationSpy = vi.fn()
+    const onRehydrateStorageSpy = vi.fn()
+    const raw = deferred<string>()
+    const store = createStore(
+      persist(() => ({ count: 0 }), {
+        name: 'bad-json-async',
+        skipHydration: true,
+        onRehydrateStorage: () => onRehydrateStorageSpy,
+        storage: createJSONStorage(() => ({
+          getItem: () => raw.promise,
+          setItem: () => {},
+          removeItem: () => {},
+        })),
+      }),
+    )
+    store.persist.onFinishHydration(finishHydrationSpy)
+
+    const hydration = store.persist.rehydrate()
+    raw.resolve('{broken json')
+    await hydration
+
+    expect(store.persist.hasHydrated()).toBe(true)
+    expect(finishHydrationSpy).toHaveBeenCalledTimes(1)
+    expect(finishHydrationSpy).toHaveBeenCalledWith({ count: 0 })
+    expect(onRehydrateStorageSpy).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      expect.any(SyntaxError),
+    )
+    expect(store.getState().count).toBe(0)
+  })
+
+  it('settles after an async migration rejection', async () => {
+    const finishHydrationSpy = vi.fn()
+    const onRehydrateStorageSpy = vi.fn()
+    const migrateError = new Error('async migrate boom')
+    const migration = rejectableDeferred<{ count: number }>()
+    const store = createStore(
+      persist(() => ({ count: 0 }), {
+        name: 'migrate-reject-async',
+        version: 1,
+        skipHydration: true,
+        migrate: () => migration.promise,
+        onRehydrateStorage: () => onRehydrateStorageSpy,
+        storage: {
+          getItem: () => ({ state: { count: 1 }, version: 0 }),
+          setItem: () => {},
+          removeItem: () => {},
+        },
+      }),
+    )
+    store.persist.onFinishHydration(finishHydrationSpy)
+
+    const hydration = store.persist.rehydrate()
+    migration.reject(migrateError)
+    await Promise.all([hydration, migration.promise.catch(() => {})])
+
+    expect(store.persist.hasHydrated()).toBe(true)
+    expect(finishHydrationSpy).toHaveBeenCalledTimes(1)
+    expect(finishHydrationSpy).toHaveBeenCalledWith({ count: 0 })
+    expect(onRehydrateStorageSpy).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      migrateError,
+    )
+  })
+
+  it('settles when getItem rejects', async () => {
+    const finishHydrationSpy = vi.fn()
+    const onRehydrateStorageSpy = vi.fn()
+    const readError = new Error('getItem boom')
+    const read = rejectableDeferred<string | null>()
+    const store = createStore(
+      persist(() => ({ count: 0 }), {
+        name: 'getitem-reject',
+        skipHydration: true,
+        onRehydrateStorage: () => onRehydrateStorageSpy,
+        storage: createJSONStorage(() => ({
+          getItem: () => read.promise,
+          setItem: () => {},
+          removeItem: () => {},
+        })),
+      }),
+    )
+    store.persist.onFinishHydration(finishHydrationSpy)
+
+    const hydration = store.persist.rehydrate()
+    read.reject(readError)
+    await Promise.all([hydration, read.promise.catch(() => {})])
+
+    expect(store.persist.hasHydrated()).toBe(true)
+    expect(finishHydrationSpy).toHaveBeenCalledTimes(1)
+    expect(finishHydrationSpy).toHaveBeenCalledWith({ count: 0 })
+    expect(onRehydrateStorageSpy).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      readError,
+    )
+  })
+
+  it('preserves keys written by the user while async hydration is pending', async () => {
+    const rawSnapshot = deferred<string>()
+    const setItemSpy = vi.fn()
+    const useBoundStore = create<{
+      count: number
+      label: string
+      inc: () => void
+    }>()(
+      persist(
+        (set) => ({
+          count: 0,
+          label: 'initial',
+          inc: () => set((state) => ({ count: state.count + 1 })),
+        }),
+        {
+          name: 'user-write-during-hydration',
+          skipHydration: true,
+          storage: createJSONStorage(() => ({
+            getItem: () => rawSnapshot.promise,
+            setItem: setItemSpy,
+            removeItem: () => {},
+          })),
+        },
+      ),
+    )
+
+    const hydration = useBoundStore.persist.rehydrate()
+    useBoundStore.getState().inc()
+    useBoundStore.setState({ label: 'user-label' })
+    expect(useBoundStore.getState()).toMatchObject({
+      count: 1,
+      label: 'user-label',
+    })
+
+    rawSnapshot.resolve(
+      JSON.stringify({
+        state: { count: 42, label: 'stored-label', extra: 'stored-extra' },
+        version: 0,
+      }),
+    )
+    await hydration
+
+    expect(useBoundStore.getState()).toEqual({
+      count: 1,
+      label: 'user-label',
+      extra: 'stored-extra',
+      inc: expect.any(Function),
+    })
+    // The user writes were persisted through the wrapped setState path.
+    expect(setItemSpy).toHaveBeenCalled()
+  })
+
+  it('keeps current user values when several rehydrations race with writes', async () => {
+    const first = deferred<Snapshot>()
+    const second = deferred<Snapshot>()
+    const third = deferred<Snapshot>()
+    let reads = 0
+    const finishHydrationSpy = vi.fn()
+    const store = createStore(
+      persist(() => ({ count: 0, note: 'init' }), {
+        name: 'concurrent-writes-race',
+        skipHydration: true,
+        storage: {
+          getItem: () => {
+            reads += 1
+            if (reads === 1) return first.promise
+            if (reads === 2) return second.promise
+            return third.promise
+          },
+          setItem: () => {},
+          removeItem: () => {},
+        },
+      }),
+    )
+    store.persist.onFinishHydration(finishHydrationSpy)
+
+    const hydration1 = store.persist.rehydrate()
+    const hydration2 = store.persist.rehydrate()
+    const hydration3 = store.persist.rehydrate()
+
+    store.setState({ count: 7 })
+    store.setState({ note: 'user-note' })
+
+    first.resolve({ state: { count: 10, note: 's1' }, version: 0 })
+    second.resolve({ state: { count: 20, note: 's2' }, version: 0 })
+    third.resolve({ state: { count: 30, note: 's3' }, version: 0 })
+    await Promise.all([hydration1, hydration2, hydration3])
+
+    expect(reads).toBe(3)
+    expect(store.getState()).toEqual({ count: 7, note: 'user-note' })
+    expect(finishHydrationSpy).toHaveBeenCalledTimes(1)
+    expect(finishHydrationSpy).toHaveBeenCalledWith({
+      count: 7,
+      note: 'user-note',
+    })
+  })
+
+  it('dismisses a loading skeleton through onFinishHydration even for corrupt JSON', async () => {
+    const raw = deferred<string>()
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'skeleton-bad-json',
+        storage: createJSONStorage(() => ({
+          getItem: () => raw.promise,
+          setItem: () => {},
+          removeItem: () => {},
+        })),
+      }),
+    )
+
+    function Gate() {
+      const [ready, setReady] = useState(false)
+      useEffect(() => {
+        const unsubscribe = useBoundStore.persist.onFinishHydration(() => {
+          setReady(true)
+        })
+        return unsubscribe
+      }, [])
+      const count = useBoundStore((state) => state.count)
+      return ready ? <div>ready: {count}</div> : <div>skeleton</div>
+    }
+
+    render(<Gate />)
+    expect(screen.getByText('skeleton')).toBeInTheDocument()
+
+    await act(async () => {
+      raw.resolve('{broken json')
+      await sleep(10)
+    })
+
+    expect(await screen.findByText('ready: 0')).toBeInTheDocument()
+    expect(useBoundStore.persist.hasHydrated()).toBe(true)
   })
 })

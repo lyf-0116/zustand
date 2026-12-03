@@ -99,20 +99,23 @@ it('reports a rejected PromiseLike migration without writing to storage', async 
   const migration = deferred<State>()
   const setItem = vi.fn()
   const completed = vi.fn()
+  const finished = vi.fn()
   const store = createPersistedStore({
     storage: { ...syncStorage, setItem },
     version: 1,
     migrate: () => createPromiseLike(migration.promise),
     onRehydrateStorage: () => completed,
   })
+  store.persist.onFinishHydration(finished)
 
   const hydration = store.persist.rehydrate()
   migration.reject(error)
   await Promise.all([hydration, migration.promise.catch(() => {})])
 
   expect(setItem).not.toHaveBeenCalled()
-  expect(store.persist.hasHydrated()).toBe(false)
+  expect(store.persist.hasHydrated()).toBe(true)
   expect(completed).toHaveBeenCalledExactlyOnceWith(undefined, error)
+  expect(finished).toHaveBeenCalledExactlyOnceWith({ count: 0 })
 })
 
 it('waits for a PromiseLike migration write before completing hydration', async () => {
@@ -142,6 +145,7 @@ it('reports a rejected PromiseLike migration write', async () => {
   const error = new Error('write failed')
   const write = deferred<void>()
   const completed = vi.fn()
+  const finished = vi.fn()
   const store = createPersistedStore({
     storage: {
       ...syncStorage,
@@ -151,13 +155,15 @@ it('reports a rejected PromiseLike migration write', async () => {
     migrate: () => migrated,
     onRehydrateStorage: () => completed,
   })
+  store.persist.onFinishHydration(finished)
 
   const hydration = store.persist.rehydrate()
   write.reject(error)
   await Promise.all([hydration, write.promise.catch(() => {})])
 
-  expect(store.persist.hasHydrated()).toBe(false)
+  expect(store.persist.hasHydrated()).toBe(true)
   expect(completed).toHaveBeenCalledExactlyOnceWith(undefined, error)
+  expect(finished).toHaveBeenCalledExactlyOnceWith(migrated)
 })
 
 it('returns a native Promise while applying synchronous hydration immediately', async () => {

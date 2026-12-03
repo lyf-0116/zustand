@@ -11,6 +11,14 @@ export interface StoreApi<T> {
   getState: () => T
   getInitialState: () => T
   subscribe: (listener: (state: T, prevState: T) => void) => () => void
+  /**
+   * Runs `callback` with subscriber notifications deferred. State is assigned
+   * immediately, so `getState()` reflects every update inside the batch, while
+   * listeners are notified a single time (with the final state) when the
+   * outermost batch finishes. Batches can be nested; only the outermost one
+   * flushes the notifications.
+   */
+  batch: <Result>(callback: () => Result) => Result
 }
 
 export type ExtractState<S> = S extends { getState: () => infer T } ? T : never
@@ -62,6 +70,13 @@ const createStoreImpl: CreateStoreImpl = (createState) => {
   type Listener = (state: TState, prevState: TState) => void
   let state: TState
   const listeners: Set<Listener> = new Set()
+  let batchDepth = 0
+  let batchDirty = false
+  let batchPreviousState: TState | undefined
+
+  const notifyListeners = (previousState: TState) => {
+    listeners.forEach((listener) => listener(state, previousState))
+  }
 
   const setState: StoreApi<TState>['setState'] = (partial, replace) => {
     // TODO: Remove type assertion once https://github.com/microsoft/TypeScript/issues/37663 is resolved
@@ -76,7 +91,14 @@ const createStoreImpl: CreateStoreImpl = (createState) => {
         (replace ?? (typeof nextState !== 'object' || nextState === null))
           ? (nextState as TState)
           : Object.assign({}, state, nextState)
-      listeners.forEach((listener) => listener(state, previousState))
+      if (batchDepth > 0) {
+        if (!batchDirty) {
+          batchDirty = true
+          batchPreviousState = previousState
+        }
+      } else {
+        notifyListeners(previousState)
+      }
     }
   }
 
@@ -91,7 +113,22 @@ const createStoreImpl: CreateStoreImpl = (createState) => {
     return () => listeners.delete(listener)
   }
 
-  const api = { setState, getState, getInitialState, subscribe }
+  const batch: StoreApi<TState>['batch'] = (callback) => {
+    batchDepth += 1
+    try {
+      return callback()
+    } finally {
+      batchDepth -= 1
+      if (batchDepth === 0 && batchDirty) {
+        const previousState = batchPreviousState as TState
+        batchDirty = false
+        batchPreviousState = undefined
+        notifyListeners(previousState)
+      }
+    }
+  }
+
+  const api = { setState, getState, getInitialState, subscribe, batch }
   const initialState = (state = createState(setState, getState, api))
   return api as any
 }

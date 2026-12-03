@@ -31,6 +31,7 @@ it('creates a store hook and api object', () => {
         [Function],
         [Function],
         {
+          "batch": [Function],
           "getInitialState": [Function],
           "getState": [Function],
           "setState": [Function],

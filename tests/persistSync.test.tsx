@@ -757,4 +757,106 @@ describe('persist middleware with sync configuration', () => {
     expect(useBoundStore.persist.hasHydrated()).toBe(true)
     expect(setItem).toBeCalledTimes(0)
   })
+
+  it('marks hydration finished and notifies finish listeners when JSON is corrupt', async () => {
+    const finishHydrationSpy = vi.fn()
+    const onRehydrateStorageSpy = vi.fn()
+
+    const storage = {
+      getItem: () => '{broken json',
+      setItem: () => {},
+      removeItem: () => {},
+    }
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        skipHydration: true,
+        storage: createJSONStorage(() => storage),
+        onRehydrateStorage: () => onRehydrateStorageSpy,
+      }),
+    )
+    useBoundStore.persist.onFinishHydration(finishHydrationSpy)
+
+    await useBoundStore.persist.rehydrate()
+
+    expect(useBoundStore.persist.hasHydrated()).toBe(true)
+    expect(finishHydrationSpy).toBeCalledTimes(1)
+    expect(finishHydrationSpy).toBeCalledWith({ count: 0 })
+    expect(onRehydrateStorageSpy).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      expect.any(SyntaxError),
+    )
+    expect(useBoundStore.getState()).toEqual({ count: 0 })
+  })
+
+  it('marks hydration finished and notifies finish listeners when migrate throws', async () => {
+    const finishHydrationSpy = vi.fn()
+    const onRehydrateStorageSpy = vi.fn()
+    const migrateError = new Error('migrate error')
+
+    const storage = {
+      getItem: () =>
+        JSON.stringify({
+          state: { count: 42 },
+          version: 12,
+        }),
+      setItem: () => {},
+      removeItem: () => {},
+    }
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        version: 13,
+        skipHydration: true,
+        storage: createJSONStorage(() => storage),
+        migrate: () => {
+          throw migrateError
+        },
+        onRehydrateStorage: () => onRehydrateStorageSpy,
+      }),
+    )
+    useBoundStore.persist.onFinishHydration(finishHydrationSpy)
+
+    await useBoundStore.persist.rehydrate()
+
+    expect(useBoundStore.persist.hasHydrated()).toBe(true)
+    expect(finishHydrationSpy).toBeCalledTimes(1)
+    expect(finishHydrationSpy).toBeCalledWith({ count: 0 })
+    expect(onRehydrateStorageSpy).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      migrateError,
+    )
+    expect(useBoundStore.getState()).toEqual({ count: 0 })
+  })
+
+  it('resets hasHydrated when clearStorage is called after hydration', async () => {
+    const removeItemSpy = vi.fn()
+
+    const storage = {
+      getItem: () => JSON.stringify({ state: { count: 1 }, version: 0 }),
+      setItem: () => {},
+      removeItem: removeItemSpy,
+    }
+
+    const useBoundStore = create(
+      persist(() => ({ count: 0 }), {
+        name: 'test-storage',
+        skipHydration: true,
+        storage: createJSONStorage(() => storage),
+      }),
+    )
+
+    await useBoundStore.persist.rehydrate()
+    expect(useBoundStore.persist.hasHydrated()).toBe(true)
+    expect(useBoundStore.getState().count).toBe(1)
+
+    useBoundStore.persist.clearStorage()
+
+    expect(removeItemSpy).toBeCalledWith('test-storage')
+    expect(useBoundStore.persist.hasHydrated()).toBe(false)
+    // Clearing must not reset the live state.
+    expect(useBoundStore.getState().count).toBe(1)
+  })
 })

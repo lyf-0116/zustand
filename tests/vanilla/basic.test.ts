@@ -22,6 +22,7 @@ it('create a store', () => {
         [Function],
         [Function],
         {
+          "batch": [Function],
           "getInitialState": [Function],
           "getState": [Function],
           "setState": [Function],
@@ -29,6 +30,7 @@ it('create a store', () => {
         },
       ],
       "result": {
+        "batch": [Function],
         "getInitialState": [Function],
         "getState": [Function],
         "setState": [Function],
